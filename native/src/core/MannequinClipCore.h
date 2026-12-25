@@ -412,6 +412,28 @@ namespace Phantasm::MannequinClipCore
         return std::isfinite(s) && std::fabs(s) >= 0.01f && std::fabs(s) <= 10.0f;
     }
 
+    // ── Tracks that key nothing ──
+
+    inline constexpr float kIdentityTol = 1e-4f;   ///< game units, and quaternion components
+
+    /// Whether a local transform is the identity: no translation and the unit rotation either way round (q: x y z w).
+    /// A track Havok stores no data for samples as exactly this on every frame.
+    inline bool IsIdentityLocal(float tx, float ty, float tz, float qx, float qy, float qz, float qw) noexcept
+    {
+        return std::fabs(tx) <= kIdentityTol && std::fabs(ty) <= kIdentityTol && std::fabs(tz) <= kIdentityTol &&
+               std::fabs(qx) <= kIdentityTol && std::fabs(qy) <= kIdentityTol && std::fabs(qz) <= kIdentityTol &&
+               std::fabs(std::fabs(qw) - 1.0f) <= kIdentityTol;
+    }
+
+    /// Whether a track the clip keys nothing on (the identity on every frame) gives up its bone, which then keeps its
+    /// own offset as a bone the clip has no track for: only where the skeleton's reference pose holds the bone away
+    /// from its parent (NPC COM, 69 units over NPC Root), whom the identity would collapse it onto. A bone whose
+    /// reference is the identity (NPC Root) is drawn the same either way and stays driven.
+    inline bool ReleasesUnkeyed(bool identityEveryFrame, bool referenceIdentity) noexcept
+    {
+        return identityEveryFrame && !referenceIdentity;
+    }
+
     // ── The idle cycle ──
 
     /// The paused base loop breaks into a one-shot this long after it starts (uniform between the two).

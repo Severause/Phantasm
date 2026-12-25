@@ -443,5 +443,15 @@ namespace Phantasm::Tests
             Check(strayKept[1] == 0 && stray[9] == 0 && stray[10] == 0, "layers: a thin layer's nodes go back to the base loop");
             Check(stray[11] == -1 && strayKept[0] == 10, "layers: and a node the base loop does not drive to none");
         }
+
+        // 13. Tracks that key nothing (some clips leave NPC COM so)
+        Check(MC::IsIdentityLocal(0, 0, 0, 0, 0, 0, 1) && MC::IsIdentityLocal(0, 0, 0, 0, 0, 0, -1),
+              "unkeyed: no move and the unit rotation either way round is the identity");
+        Check(!MC::IsIdentityLocal(0, 0, 68.91f, 0, 0, 0, 1), "unkeyed: NPC COM's reference height is not");
+        Check(!MC::IsIdentityLocal(0, 0, 0, 0, 0, 0.7071f, 0.7071f), "unkeyed: a turn is not");
+        Check(!MC::IsIdentityLocal(0, 0.01f, 0, 0, 0, 0, 1), "unkeyed: a hundredth of a unit is a move");
+        Check(MC::ReleasesUnkeyed(true, false), "unkeyed: a bone its skeleton holds off its parent keeps its own offset");
+        Check(!MC::ReleasesUnkeyed(true, true), "unkeyed: a bone whose reference is the identity stays driven");
+        Check(!MC::ReleasesUnkeyed(false, false), "unkeyed: a track that keys any frame drives its bone");
     }
 }

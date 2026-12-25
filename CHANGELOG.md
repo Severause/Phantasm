@@ -76,6 +76,31 @@ For mod authors:
 - The log's physics lines count the SMP bones kept out of the body. The rules are
   `native/src/core/MannequinCollisionCore.h`.
 
+## Unreleased
+
+For players:
+
+- A prop an animation fits to the body, skinned to its bones (a yoke over the shoulders and wrists), is
+  worn in a scene a view draws the way armour is: each of its bones on the actor's bone of that name. Phantasm drew
+  such a piece rigid on the bone it hangs from, its vertices still at the body's height, so a yoke floated a whole
+  torso above the wearer.
+- A prop an animation carries on one of the skeleton's bones (a tankard raised to the mouth on AnimObjectB, a potion
+  in the hand) hangs where the animation puts that bone: Phantasm finds the bone through the animation's own track
+  for it, and where the actor's 3D keeps no node for it that the animation moves, composes that track on the bone's
+  skeleton parent as the game does. It used to take whatever node of that name the actor's 3D answered, which on
+  some actors drew the prop well away from the hand.
+- An animation that keys nothing for a bone its skeleton holds away from its parent no longer drops that bone onto
+  its parent. Two clips of a widely used animation framework leave NPC COM so: the actor was drawn
+  a hip height too low, their legs under the floor.
+
+For mod authors:
+
+- `Phantasm.log`'s line for a prop on an actor (`MannequinRenderer/props: ... drawn on`) says when its bone came from
+  the animation's track, and when the actor's node of that name is not the one the animation poses, how far that node
+  is from the prop; for a skinned prop, how many of its bones ride the actor's.
+- The line for an animation file a view plays (`MannequinRenderer/live: ... plays`) counts its tracks that key nothing
+  on a bone held off its parent.
+
 ## 1.3.0 - 2026-11-17
 
 For players:
