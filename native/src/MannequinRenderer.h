@@ -132,6 +132,8 @@ namespace Phantasm
         // redraws.
         void SetFloor(std::uint32_t view, bool on);
         void SetLighting(std::uint32_t view, std::string_view preset);
+        // The "backdrop" hint: transparent leaves the render target's background alpha at zero.
+        void SetTransparentBackdrop(std::uint32_t view, bool on);
         // The "aim" hint: face points the camera at the drawn head from where the face looks, following the head as
         // it moves; figure (or any other text) the chest-anchored orbit from the actor's heading. A change redraws.
         void SetAim(std::uint32_t view, std::string_view aim);
