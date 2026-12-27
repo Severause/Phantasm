@@ -341,4 +341,21 @@ namespace Phantasm::ActorCollectCore
         if (parentTookChain) return worldScale <= std::fabs(parentWorldScale * localScale) * kWrittenWorldRatio;
         return WorldShrunk(worldScale, parentWorldScale, localScale);
     }
+
+    /// RaceMenu's High Heels override can update a skeleton node after the engine has cached a skin's
+    /// boneWorldTransforms entry. Prefer the node only for a material translation mismatch; ordinary cached entries
+    /// remain the engine's authoritative palette source.
+    inline bool SkinWorldTableIsStale(float tableX, float tableY, float tableZ, float nodeX, float nodeY,
+                                      float nodeZ) noexcept
+    {
+        constexpr float kStaleTranslation = 0.5f;
+        if (!std::isfinite(tableX) || !std::isfinite(tableY) || !std::isfinite(tableZ) || !std::isfinite(nodeX) ||
+            !std::isfinite(nodeY) || !std::isfinite(nodeZ)) {
+            return false;
+        }
+        const float dx = tableX - nodeX;
+        const float dy = tableY - nodeY;
+        const float dz = tableZ - nodeZ;
+        return dx * dx + dy * dy + dz * dz > kStaleTranslation * kStaleTranslation;
+    }
 }

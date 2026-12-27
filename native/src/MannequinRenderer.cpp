@@ -3031,6 +3031,10 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
     // The actor's live head bone, found by this collect's anchor pre-pass
     // (null outside one, or when there is none).
     static thread_local RE::NiAVObject* s_liveHeadNode    = nullptr;
+    // The vertical RaceMenu/NiOverride offset between the race skeleton's
+    // authored head and the classic pose's head. Static body/armor pieces
+    // without a bone list do not receive it through a skin palette.
+    static thread_local float s_staticSkinOffsetZ = 0.0f;
 
     // Set once a body-skin geom binds a real (>32px) diffuse; a later body-skin
     // geom with an unrecoverable placeholder then drops as a duplicate (see
@@ -3079,6 +3083,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         s_capturedPose               = false;
         s_drawWeapons                = false;
         s_liveHeadNode               = nullptr;
+        s_staticSkinOffsetZ          = 0.0f;
         s_sawValidBodySkin           = false;
         s_skinLumaHead               = -1.0f;
         s_skinLumaHeadTint           = -1.0f;
@@ -7142,12 +7147,24 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
                 have = SafeReadBytes(&world, table, sizeof(world));
             }
             const RE::NiTransform* at = table;   // where world was read from
+            // High Heels through RaceMenu/NiOverride can update the live bone chain after this skin's cached
+            // bone-world entry was filled. The FaceGen head already follows the chain, so a stale entry would draw
+            // the body at the old height and leave a gap at the neck.
+            RE::NiAVObject* bone = nullptr;
+            RE::NiTransform boneWorld{};
+            const bool haveBone = si->bones && SafeReadBytes(&bone, si->bones + i, sizeof(bone)) && bone &&
+                                  SafeReadBytes(&boneWorld, &bone->world, sizeof(boneWorld));
+            if (have && haveBone &&
+                ActorCollectCore::SkinWorldTableIsStale(world.translate.x, world.translate.y, world.translate.z,
+                                                        boneWorld.translate.x, boneWorld.translate.y, boneWorld.translate.z)) {
+                world = boneWorld;
+                at    = &bone->world;
+            }
             if (!have) {
                 // Without a bones[] array a bone the table misses has no
                 // place: the skin root would collapse it there unseen.
                 if (!si->bones) return "a bone with no transform";
-                RE::NiAVObject* bone = nullptr;
-                SafeReadBytes(&bone, si->bones + i, sizeof(bone));
+                if (!bone) SafeReadBytes(&bone, si->bones + i, sizeof(bone));
                 RE::NiAVObject* src = bone ? bone : si->rootParent;
                 if (!src) return "a bone with no transform";
                 world = src->world;
@@ -7468,6 +7485,13 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
                     if (s_drawWeapons) RigidBindReparent(geom, actor, worldMat);
                 } else {
                     restPalette = BuildRestPalette(rd.skinInstance.get(), geom, actor);
+                    // Body replacers and many outfits retain a skin instance for
+                    // their material data but have no bones. RaceMenu's High
+                    // Heels raises the skeleton, not these root-space meshes.
+                    if (!restPalette && rd.skinInstance->numMatrices == 0 &&
+                        s_staticSkinOffsetZ != 0.0f) {
+                        worldMat = XMMatrixMultiply(worldMat, XMMatrixTranslation(0.0f, 0.0f, s_staticSkinOffsetZ));
+                    }
                 }
             }
         } else {
@@ -14626,6 +14650,27 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
                 headLabel = fmt::format("bind (skin '{}')", bm->headSource);
             }
             ArmHeadReparent(s_liveHeadNode, headBoneWorld, actor, headLabel);
+        }
+        // High Heels changes the live skeleton's height while an unskinned
+        // body/armor mesh remains attached at the actor root. Measure that
+        // difference against the race skeleton's authored head, so only the
+        // root-space meshes need a translation in the classic pose.
+        if (!s_capturedPose && s_liveHeadNode) {
+            if (const SkeletonNif* nif = ResolveSkeletonNif(actor); nif && nif->headFound) {
+                XMMATRIX drawnHead = NiTransformToXM(s_liveHeadNode->world);
+                if (bindHeadWon) {
+                    drawnHead = headBoneWorld;
+                } else if (const XMMATRIX* rest = RestWorldOf(s_liveHeadNode)) {
+                    drawnHead = *rest;
+                }
+                const XMMATRIX authoredHead = XMMatrixMultiply(nif->headFromRoot, NiTransformToXM(root->world));
+                const float offset = XMVectorGetZ(drawnHead.r[3]) - XMVectorGetZ(authoredHead.r[3]);
+                if (std::isfinite(offset) && std::fabs(offset) > 0.5f) {
+                    s_staticSkinOffsetZ = offset;
+                    SKSE::log::info("MannequinRenderer: {:08X} applies {:.1f}u High Heels offset to root-space "
+                                    "body and armor meshes", actor->GetFormID(), offset);
+                }
+            }
         }
         if (headAboveFeet) {
             // What the view draws: the live head as captured; in the classic pose the drawn head, else the rest

@@ -243,5 +243,11 @@ namespace Phantasm::Tests
         Check(!AC::TakesChain(false, nan, 1.0f, 1.0f) && !AC::TakesChain(true, nan, 1.0f, 1.0f) &&
                   !AC::TakesChain(false, 0.001f, nan, 1.0f) && !AC::TakesChain(false, 0.001f, 1.0f, nan),
               "shrunk world: a scale that cannot be read replaces nothing");
+
+        Check(AC::SkinWorldTableIsStale(0.0f, 0.0f, 100.0f, 0.0f, 0.0f, 112.0f),
+              "skin palette: a High Heels-sized cached bone offset takes the node world");
+        Check(!AC::SkinWorldTableIsStale(0.0f, 0.0f, 100.0f, 0.2f, 0.1f, 100.1f) &&
+                  !AC::SkinWorldTableIsStale(nan, 0.0f, 100.0f, 0.0f, 0.0f, 112.0f),
+              "skin palette: ordinary drift and non-finite data keep the cached world");
     }
 }
