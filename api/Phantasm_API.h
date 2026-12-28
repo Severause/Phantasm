@@ -152,8 +152,9 @@ namespace PHANTASM_API
         const char*         reason;          // when !ok, a token as above
         std::uint32_t       width, height;
         const std::uint8_t* rgba;            // width * height * 4 bytes, sRGB: on the view's backdrop, or for a
-                                             // Cutout, a Portrait or an item still premultiplied by alpha in linear
-                                             // light on transparent black
+                                             // Cutout, a Portrait, an item still or a Figure of a view whose backdrop
+                                             // hint is transparent, premultiplied by alpha in linear light on
+                                             // transparent black
         float               standingPx;      // a Cutout or a Portrait: the figure's standing height in the picture's
                                              // pixels; else 0
         std::uint32_t       reserved0;       // since 0.4.0: always 0 (keeps the field below past the 0.3.0 end)

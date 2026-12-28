@@ -126,6 +126,7 @@ does not answer replies `{"known":false}`.
 | `CancelStill` covers the interval between capture and neural delivery | 1.3.1 | `pluginVersion >= 10301` |
 | Deferred still readback and bounded neural processing | 1.3.2 | `pluginVersion >= 10302` |
 | Actor views keep drawing when neural processing is busy | 1.3.3 | `pluginVersion >= 10303` |
+| The `backdrop` hint (actor views) | 1.4.0 | `pluginVersion >= 10400` (an older build ignores the hint and draws an opaque backdrop) |
 
 1.1.0 was a test build only: 1.2.0 is the first release with what this table gives as 1.1.0. Gate on the number shown.
 

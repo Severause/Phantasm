@@ -450,8 +450,27 @@ namespace Phantasm::Tests
         Check(!MC::IsIdentityLocal(0, 0, 68.91f, 0, 0, 0, 1), "unkeyed: NPC COM's reference height is not");
         Check(!MC::IsIdentityLocal(0, 0, 0, 0, 0, 0.7071f, 0.7071f), "unkeyed: a turn is not");
         Check(!MC::IsIdentityLocal(0, 0.01f, 0, 0, 0, 0, 1), "unkeyed: a hundredth of a unit is a move");
-        Check(MC::ReleasesUnkeyed(true, false), "unkeyed: a bone its skeleton holds off its parent keeps its own offset");
-        Check(!MC::ReleasesUnkeyed(true, true), "unkeyed: a bone whose reference is the identity stays driven");
-        Check(!MC::ReleasesUnkeyed(false, false), "unkeyed: a track that keys any frame drives its bone");
+        Check(MC::UseOfTrack(true, false, true) == MC::TrackUse::kReleased,
+              "unkeyed: a bone held off its parent keeps its own offset while the graph plays the clip");
+        Check(MC::UseOfTrack(true, false, false) == MC::TrackUse::kReference,
+              "unkeyed: and takes the reference pose in a clip the actor is not playing");
+        Check(MC::UseOfTrack(true, true, true) == MC::TrackUse::kKeyed && MC::UseOfTrack(true, true, false) == MC::TrackUse::kKeyed,
+              "unkeyed: a bone whose reference is the identity stays driven");
+        Check(MC::UseOfTrack(false, false, true) == MC::TrackUse::kKeyed && MC::UseOfTrack(false, false, false) == MC::TrackUse::kKeyed,
+              "unkeyed: a track that keys any frame drives its bone");
+
+        // 14. A bone with no node of its own, composed up its skeleton parents' tracks
+        {
+            const std::vector<std::int32_t> parents{ -1, 0, 1, 2 };
+            const auto parentOf = [&](std::int32_t k) { return parents[static_cast<std::size_t>(k)]; };
+            const auto onOne    = MC::ChainToPosed(3, parentOf, [](std::int32_t k) { return k == 1 ? 7 : -1; });
+            Check(onOne.on == 7 && onOne.tracks == std::vector<std::int32_t>{ 3, 2 }, "chain: up to the first posed parent");
+            const auto onNone = MC::ChainToPosed(3, parentOf, [](std::int32_t) { return -1; });
+            Check(onNone.on == -1 && onNone.tracks == std::vector<std::int32_t>{ 3, 2, 1, 0 }, "chain: no posed parent, on nothing");
+            const auto cut = MC::ChainToPosed(2, [](std::int32_t) { return -1; }, [](std::int32_t) { return 5; });
+            Check(cut.on == -1 && cut.tracks == std::vector<std::int32_t>{ 2 }, "chain: a parent with no track ends it");
+            const auto loop = MC::ChainToPosed(1, [](std::int32_t k) { return k; }, [](std::int32_t) { return -1; });
+            Check(loop.on == -1 && loop.tracks.size() == 64, "chain: a parent loop ends");
+        }
     }
 }

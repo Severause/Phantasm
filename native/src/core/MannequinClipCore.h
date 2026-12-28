@@ -425,13 +425,44 @@ namespace Phantasm::MannequinClipCore
                std::fabs(std::fabs(qw) - 1.0f) <= kIdentityTol;
     }
 
-    /// Whether a track the clip keys nothing on (the identity on every frame) gives up its bone, which then keeps its
-    /// own offset as a bone the clip has no track for: only where the skeleton's reference pose holds the bone away
-    /// from its parent (NPC COM, 69 units over NPC Root), whom the identity would collapse it onto. A bone whose
-    /// reference is the identity (NPC Root) is drawn the same either way and stays driven.
-    inline bool ReleasesUnkeyed(bool identityEveryFrame, bool referenceIdentity) noexcept
+    enum class TrackUse : std::uint8_t
     {
-        return identityEveryFrame && !referenceIdentity;
+        kKeyed,       ///< drives its bone with its own frames
+        kReference,   ///< drives its bone with the skeleton's reference pose
+        kReleased,    ///< drives nothing: its bone keeps the offset the actor's own pose gives it
+    };
+
+    /// What becomes of a track. One the clip keys nothing on (the identity on every frame) would collapse a bone the
+    /// skeleton's reference pose holds away from its parent onto that parent (NPC COM, 69 units over NPC Root). While
+    /// the actor's graph plays the clip their own pose is the clip's, so the bone keeps its offset there; any other
+    /// clip (a file's, one the actor is not playing) takes the reference, since their pose may be another one (seated,
+    /// sneaking). A bone whose reference is the identity (NPC Root) is drawn the same either way and stays driven.
+    inline TrackUse UseOfTrack(bool identityEveryFrame, bool referenceIdentity, bool graphPlaysIt) noexcept
+    {
+        if (!identityEveryFrame || referenceIdentity) return TrackUse::kKeyed;
+        return graphPlaysIt ? TrackUse::kReleased : TrackUse::kReference;
+    }
+
+    /// The tracks that compose a bone no node is posed for: its own first, then its skeleton parents' up to the first
+    /// whose parent track has a posed node (on: that node). on -1: the last one's skeleton parent has no track.
+    struct TrackChain
+    {
+        std::vector<std::int32_t> tracks;
+        std::int32_t              on = -1;
+    };
+
+    /// parentOf: a track's skeleton parent's track (-1: none); posedNode: the rig node posed by a track (-1: none).
+    template <class ParentOf, class PosedNode>
+    TrackChain ChainToPosed(std::int32_t track, ParentOf&& parentOf, PosedNode&& posedNode)
+    {
+        TrackChain out;
+        for (int guard = 0; track >= 0 && guard < 64; ++guard) {
+            out.tracks.push_back(track);
+            track = parentOf(track);
+            if (track >= 0) out.on = posedNode(track);
+            if (out.on >= 0) break;
+        }
+        return out;
     }
 
     // ── The idle cycle ──

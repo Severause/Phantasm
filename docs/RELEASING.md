@@ -70,8 +70,8 @@ build.
 in the zip: `Phantasm.pdb` and `PhantasmNRInProc.pdb` (the second zip), `PhantasmProbe.dll` and `testclient/` (a
 development client), and `api/` (a client copies the header from this repository).
 
-SeverActions carries its own copy of Phantasm, whose `VERSION.txt` ends `- bundled with SeverActions <version>`. The two
-installs share their files (SeverActions' copy has no `Phantasm.ini`, no `PhantasmNRInProc.dll` and no settings page),
+SeverActions up to 4.9.4 carried its own copy of Phantasm, whose `VERSION.txt` ends `- bundled with SeverActions
+<version>`; since 4.9.5 it carries none. Beside an older SeverActions, the two installs share their files (SeverActions' copy has no `Phantasm.ini`, no `PhantasmNRInProc.dll` and no settings page),
 and for each one the install the mod manager puts last wins, so the newer Phantasm goes last.
 
 ## Why there is no FOMOD

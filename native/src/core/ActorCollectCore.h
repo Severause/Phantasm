@@ -342,20 +342,35 @@ namespace Phantasm::ActorCollectCore
         return WorldShrunk(worldScale, parentWorldScale, localScale);
     }
 
-    /// RaceMenu's High Heels override can update a skeleton node after the engine has cached a skin's
-    /// boneWorldTransforms entry. Prefer the node only for a material translation mismatch; ordinary cached entries
-    /// remain the engine's authoritative palette source.
-    inline bool SkinWorldTableIsStale(float tableX, float tableY, float tableZ, float nodeX, float nodeY,
-                                      float nodeZ) noexcept
+    /// Whether a skin's bone world table lags its bones' nodes by one vertical step, as after RaceMenu lifts the
+    /// skeleton (High Heels) before the engine refills the table. Every difference (node minus table) must be the same
+    /// step, up or down: one bone out of line, a sideways move or a pose of the moment keeps the table, which is what
+    /// the game draws with.
+    class LiftSpread
     {
-        constexpr float kStaleTranslation = 0.5f;
-        if (!std::isfinite(tableX) || !std::isfinite(tableY) || !std::isfinite(tableZ) || !std::isfinite(nodeX) ||
-            !std::isfinite(nodeY) || !std::isfinite(nodeZ)) {
-            return false;
+    public:
+        static constexpr float kSame = 0.5f;   // units: the differences that still count as one step
+
+        void Add(float dx, float dy, float dz) noexcept
+        {
+            m_ok = m_ok && std::fabs(dx) <= kSame && std::fabs(dy) <= kSame && std::isfinite(dz);
+            m_lo = m_any ? std::fmin(m_lo, dz) : dz;
+            m_hi = m_any ? std::fmax(m_hi, dz) : dz;
+            m_any = true;
         }
-        const float dx = tableX - nodeX;
-        const float dy = tableY - nodeY;
-        const float dz = tableZ - nodeZ;
-        return dx * dx + dy * dy + dz * dz > kStaleTranslation * kStaleTranslation;
+        bool StillPossible() const noexcept { return m_ok && m_hi - m_lo <= kSame; }
+        bool IsLift() const noexcept { return m_any && StillPossible() && (m_lo > kSame || m_hi < -kSame); }
+
+    private:
+        float m_lo = 0.0f, m_hi = 0.0f;
+        bool  m_ok = true, m_any = false;
+    };
+
+    /// The world height a lifted "NPC" node adds: its live local height over the skeleton NIF's, by its parent's world
+    /// scale. 0 for less than a hundredth of a unit or anything that is not a number.
+    inline float HeelLift(float liveZ, float nifZ, float parentScale) noexcept
+    {
+        const float lift = (liveZ - nifZ) * parentScale;
+        return std::isfinite(lift) && std::fabs(lift) >= 0.01f ? lift : 0.0f;
     }
 }

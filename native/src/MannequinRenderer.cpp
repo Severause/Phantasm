@@ -1357,7 +1357,9 @@ float4 PS_Fx(FX_OUT input) : SV_Target
 }
 
 // The additive particles' float buffer (t0) onto the image: a hue-keeping exposure curve on each pixel's brightest
-// channel (1 - e^-L), with a little whitening where the fire is hottest, added over the scene.
+// channel (1 - e^-L), with a little whitening where the fire is hottest, added over the scene. That brightness is the
+// output's alpha: the additive blend multiplies the colour by it, so the colour is given without it, and on a
+// transparent ground a pixel no fire reaches stays clear.
 struct FULL_OUT
 {
     float4 pos : SV_Position;
@@ -1373,11 +1375,9 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
 {
     const float3 c = diffuseTex.Load(int3(int2(input.pos.xy), 0)).rgb;
     const float  L = max(c.r, max(c.g, c.b));
-    if (L <= 1.0e-5) return float4(0.0, 0.0, 0.0, 1.0);
+    if (L <= 1.0e-5) return float4(0.0, 0.0, 0.0, 0.0);
     const float T = 1.0 - exp(-L);
-    float3      o = c * (T / L);
-    o = lerp(o, float3(T, T, T), saturate((L - 1.0) * 0.15));
-    return float4(o, 1.0);
+    return float4(lerp(c / L, float3(1.0, 1.0, 1.0), saturate((L - 1.0) * 0.15)), T);
 }
 )";
 
@@ -3031,10 +3031,9 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
     // The actor's live head bone, found by this collect's anchor pre-pass
     // (null outside one, or when there is none).
     static thread_local RE::NiAVObject* s_liveHeadNode    = nullptr;
-    // The vertical RaceMenu/NiOverride offset between the race skeleton's
-    // authored head and the classic pose's head. Static body/armor pieces
-    // without a bone list do not receive it through a skin palette.
-    static thread_local float s_staticSkinOffsetZ = 0.0f;
+    // Classic pose: how far RaceMenu lifts this collect's actor (HeelLiftOf). The rest pose carries it to every skinned
+    // piece and the head; a skin with no bones takes it from here.
+    static thread_local float s_heelLift = 0.0f;
 
     // Set once a body-skin geom binds a real (>32px) diffuse; a later body-skin
     // geom with an unrecoverable placeholder then drops as a duplicate (see
@@ -3083,7 +3082,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         s_capturedPose               = false;
         s_drawWeapons                = false;
         s_liveHeadNode               = nullptr;
-        s_staticSkinOffsetZ          = 0.0f;
+        s_heelLift                   = 0.0f;
         s_sawValidBodySkin           = false;
         s_skinLumaHead               = -1.0f;
         s_skinLumaHeadTint           = -1.0f;
@@ -5820,6 +5819,37 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         return nullptr;
     }
 
+    // Whether obj hangs below the skeleton's "NPC" node, the one RaceMenu lifts.
+    static bool UnderNpcNode(const RE::NiAVObject* obj)
+    {
+        for (const RE::NiAVObject* p = obj ? obj->parent : nullptr; p; p = p->parent) {
+            if (p->name.c_str() && _stricmp(p->name.c_str(), "NPC") == 0) return true;
+        }
+        return false;
+    }
+
+    // How far RaceMenu lifts the actor, in world units: High Heels moves the skeleton's "NPC" node, which no animation
+    // drives, so its live height over the skeleton NIF's own is the lift whatever the actor is doing. 0 without one.
+    static float HeelLiftOf(RE::Actor* actor, RE::NiAVObject* root)
+    {
+        const SkeletonNif*    nif  = ResolveSkeletonNif(actor);
+        const RE::NiAVObject* node = root ? root->GetObjectByName("NPC") : nullptr;
+        const int             idx  = nif ? nif->Find(NormalizeBoneName("NPC")) : -1;
+        if (!node || idx < 0) return 0.0f;
+        const float lift = ActorCollectCore::HeelLift(node->local.translate.z, nif->tree.local[idx].t[2],
+                                                      node->parent ? node->parent->world.scale : 1.0f);
+        if (lift != 0.0f) {
+            static std::unordered_map<RE::FormID, float> s_told;   // one line per actor and height
+            const auto [it, fresh] = s_told.try_emplace(actor->GetFormID(), lift);
+            if (fresh || std::fabs(it->second - lift) > 0.05f) {
+                it->second = lift;
+                SKSE::log::info("MannequinRenderer: {:08X} is lifted {:.1f}u (High Heels): pieces with no bones are "
+                                "lifted with the skeleton", actor->GetFormID(), lift);
+            }
+        }
+        return lift;
+    }
+
     // Fills out with the skin's rest palette: per skin bone i, skinToBone_i x
     // the bone's rest world, transposed for the HLSL (the captured palette's
     // layout, FillCapturedPalette). A bone the walk did not place (an armour's
@@ -7119,10 +7149,33 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         return "no bones";
     }
 
+    // Whether a skin's bone world table was filled before RaceMenu lifted the actor (High Heels) and still holds the
+    // old height, while the bones' nodes, which the head is drawn by, stand at the new one
+    // (ActorCollectCore::LiftSpread). An entry that is the node's own world says nothing and is passed over.
+    static bool SkinTableMissesLift(RE::NiSkinInstance* si)
+    {
+        if (!si->bones || !si->boneWorldTransforms) return false;
+        ActorCollectCore::LiftSpread spread;
+        for (std::uint32_t i = 0; i < si->numMatrices; ++i) {
+            const RE::NiTransform* table = nullptr;
+            RE::NiAVObject*        bone  = nullptr;
+            if (!SafeReadBytes(&table, si->boneWorldTransforms + i, sizeof(table)) || !table ||
+                !SafeReadBytes(&bone, si->bones + i, sizeof(bone)) || !bone || table == &bone->world) {
+                continue;
+            }
+            RE::NiTransform t{}, n{};
+            if (!SafeReadBytes(&t, table, sizeof(t)) || !SafeReadBytes(&n, &bone->world, sizeof(n))) continue;
+            spread.Add(n.translate.x - t.translate.x, n.translate.y - t.translate.y, n.translate.z - t.translate.z);
+            if (!spread.StillPossible()) return false;
+        }
+        return spread.IsLift();
+    }
+
     // Fills out with the palette a skin draws with as captured: per skin bone
     // i, skinToBone_i x the bone's current world, the engine's own pair (its
     // boneWorldTransforms entry, else the bone node's world, else the skin's
-    // root parent; a world another mod left shrunk is posed again, PosedWorldAt),
+    // root parent; the nodes' for a table that misses a lift, SkinTableMissesLift;
+    // a world another mod left shrunk is posed again, PosedWorldAt),
     // transposed for the HLSL. The packed vertex indices address
     // this whole list, never a partition's own. Returns why the
     // skin cannot be read or posed, or null when out holds the palette (out is
@@ -7138,6 +7191,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         if (si->numMatrices > kMaxBones) return "more bones than the palette holds";
         if (!SkinBoneDataCovers(si, sd)) return "fewer bone data than bones";
         out.resize(si->numMatrices);
+        const bool lifted = SkinTableMissesLift(si);
         for (std::uint32_t i = 0; i < si->numMatrices; ++i) {
             RE::NiTransform world{};
             bool            have = false;
@@ -7147,24 +7201,17 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
                 have = SafeReadBytes(&world, table, sizeof(world));
             }
             const RE::NiTransform* at = table;   // where world was read from
-            // High Heels through RaceMenu/NiOverride can update the live bone chain after this skin's cached
-            // bone-world entry was filled. The FaceGen head already follows the chain, so a stale entry would draw
-            // the body at the old height and leave a gap at the neck.
             RE::NiAVObject* bone = nullptr;
-            RE::NiTransform boneWorld{};
-            const bool haveBone = si->bones && SafeReadBytes(&bone, si->bones + i, sizeof(bone)) && bone &&
-                                  SafeReadBytes(&boneWorld, &bone->world, sizeof(boneWorld));
-            if (have && haveBone &&
-                ActorCollectCore::SkinWorldTableIsStale(world.translate.x, world.translate.y, world.translate.z,
-                                                        boneWorld.translate.x, boneWorld.translate.y, boneWorld.translate.z)) {
-                world = boneWorld;
+            if (si->bones) SafeReadBytes(&bone, si->bones + i, sizeof(bone));
+            RE::NiTransform nodeWorld{};
+            if (have && lifted && bone && SafeReadBytes(&nodeWorld, &bone->world, sizeof(nodeWorld))) {
+                world = nodeWorld;
                 at    = &bone->world;
             }
             if (!have) {
                 // Without a bones[] array a bone the table misses has no
                 // place: the skin root would collapse it there unseen.
                 if (!si->bones) return "a bone with no transform";
-                if (!bone) SafeReadBytes(&bone, si->bones + i, sizeof(bone));
                 RE::NiAVObject* src = bone ? bone : si->rootParent;
                 if (!src) return "a bone with no transform";
                 world = src->world;
@@ -7485,12 +7532,10 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
                     if (s_drawWeapons) RigidBindReparent(geom, actor, worldMat);
                 } else {
                     restPalette = BuildRestPalette(rd.skinInstance.get(), geom, actor);
-                    // Body replacers and many outfits retain a skin instance for
-                    // their material data but have no bones. RaceMenu's High
-                    // Heels raises the skeleton, not these root-space meshes.
-                    if (!restPalette && rd.skinInstance->numMatrices == 0 &&
-                        s_staticSkinOffsetZ != 0.0f) {
-                        worldMat = XMMatrixMultiply(worldMat, XMMatrixTranslation(0.0f, 0.0f, s_staticSkinOffsetZ));
+                    // A skin with no bones stays at the actor's root, so a High Heels lift of the skeleton passes it
+                    // by, unless it hangs below the lifted node.
+                    if (!restPalette && rd.skinInstance->numMatrices == 0 && s_heelLift != 0.0f && !UnderNpcNode(geom)) {
+                        worldMat = XMMatrixMultiply(worldMat, XMMatrixTranslation(0.0f, 0.0f, s_heelLift));
                     }
                 }
             }
@@ -11431,7 +11476,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         bool                       motion   = false;   // the captured view follows the NPC
         bool                       weapons  = true;
         bool                       floor    = true;
-        bool                       transparentBackdrop = false;
+        bool                       transparentBackdrop = false;   // cleared to transparent black, not the preset's
         MirrorLightingCore::Preset lighting = MirrorLightingCore::kDefaultPreset;
         bool                       freeze   = false;   // draw the look held when it froze (FreezeCore, TendActorLive)
         StillShotCore::Aim         aim      = StillShotCore::Aim::kFigure;   // the camera faces the drawn head (FaceAimCore)
@@ -12785,14 +12830,16 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         XMFLOAT3 t{};               // translation, game units, character scale applied
         XMFLOAT4 q{ 0, 0, 0, 1 };   // rotation, x y z w (Havok's order and DirectXMath's)
     };
-    // A track's skeleton bone (TrackBonesOf): its name, the track of its skeleton parent (-1: none), the parent the
-    // engine composes the track's local on, and whether the skeleton's reference pose holds it away from that parent.
-    // A prop is hung on a bone through it (PropBoneIn).
+    // A track's skeleton bone (TrackBonesOf): its name, the name and the track (-1: none) of its skeleton parent, the
+    // parent the engine composes the track's local on, its local in the skeleton's reference pose, and whether that
+    // holds it away from the parent. A prop is hung on a bone through it (PropBoneIn).
     struct ClipTrackBone
     {
-        std::string  name;
-        std::int32_t parent  = -1;
-        bool         heldOff = false;
+        std::string    name;
+        std::string    parentName;   // "" for the skeleton's root bone
+        std::int32_t   parent = -1;
+        ClipFrameTrack reference;
+        bool           heldOff = false;
     };
     // One clip baked into our memory.
     struct ClipTake
@@ -12812,9 +12859,13 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         float                     speed       = 1.0f;
         float                     engineTime  = 0.0f;   // the engine's own time for the clip at the last check
         std::vector<std::int32_t> nodeTrack;            // per rig node, the track driving its local; -1 = its live offset
+        // The nodes of the tracks MC::UseOfTrack released (rig node, track): each keeps its live offset here, and is
+        // driven by the track, whose frames are the reference pose's, once the take is pooled (PoolClipTake).
+        std::vector<std::pair<std::int32_t, std::int32_t>> released;
+        bool                                               graphPlayed = false;   // baked from a clip the actor's graph played
         // Per track, its skeleton bone (null when the skeleton was not read); shared, as the frames are.
         std::shared_ptr<const std::vector<ClipTrackBone>> bones;
-        int                                               unkeyed = 0;   // tracks MC::ReleasesUnkeyed gave up (the log)
+        int                                               unkeyed = 0;   // tracks MC::UseOfTrack gave no frames of their own (the log)
 
         void SetWindow(const MC::Window& w)
         {
@@ -14652,27 +14703,8 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
             }
             ArmHeadReparent(s_liveHeadNode, headBoneWorld, actor, headLabel);
         }
-        // High Heels changes the live skeleton's height while an unskinned
-        // body/armor mesh remains attached at the actor root. Measure that
-        // difference against the race skeleton's authored head, so only the
-        // root-space meshes need a translation in the classic pose.
-        if (!s_capturedPose && s_liveHeadNode) {
-            if (const SkeletonNif* nif = ResolveSkeletonNif(actor); nif && nif->headFound) {
-                XMMATRIX drawnHead = NiTransformToXM(s_liveHeadNode->world);
-                if (bindHeadWon) {
-                    drawnHead = headBoneWorld;
-                } else if (const XMMATRIX* rest = RestWorldOf(s_liveHeadNode)) {
-                    drawnHead = *rest;
-                }
-                const XMMATRIX authoredHead = XMMatrixMultiply(nif->headFromRoot, NiTransformToXM(root->world));
-                const float offset = XMVectorGetZ(drawnHead.r[3]) - XMVectorGetZ(authoredHead.r[3]);
-                if (std::isfinite(offset) && std::fabs(offset) > 0.5f) {
-                    s_staticSkinOffsetZ = offset;
-                    SKSE::log::info("MannequinRenderer: {:08X} applies {:.1f}u High Heels offset to root-space "
-                                    "body and armor meshes", actor->GetFormID(), offset);
-                }
-            }
-        }
+        // Without a rest pose every piece and the head keep their bind placement, unlifted.
+        s_heelLift = !s_capturedPose && s_activeRestPose ? HeelLiftOf(actor, root) : 0.0f;
         if (headAboveFeet) {
             // What the view draws: the live head as captured; in the classic pose the drawn head, else the rest
             // pose's (a giant's head is out of the bind band), else the live one.
@@ -16885,12 +16917,18 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         PooledTake k;
         k.take = t;
         k.take.nodeTrack.clear();
+        k.take.released.clear();
+        k.take.graphPlayed = false;
         k.take.animKey  = 0;
         k.take.startSec = 0.0f;
         for (std::size_t i = 0; i < t.nodeTrack.size() && i < rigNames.size(); ++i) {
             if (t.nodeTrack[i] >= 0 && !rigNames[i].empty()) k.drives.emplace_back(rigNames[i], t.nodeTrack[i]);
         }
         if (k.drives.empty()) return false;
+        for (const auto& [r, track] : t.released) {
+            const auto i = static_cast<std::size_t>(r);
+            if (i < rigNames.size() && !rigNames[i].empty()) k.drives.emplace_back(rigNames[i], track);
+        }
         auto&      e     = s_clipPool[key];
         auto&      takes = e.takes;
         const auto size0 = takes.size();
@@ -17049,12 +17087,14 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
             auto& e = (*out)[static_cast<std::size_t>(k)];
             if (const char* n = skel->bones[b].name.c_str()) e.name = n;
             const std::int32_t pb = b < np ? skel->parentIndices[b] : -1;
-            e.parent              = pb >= 0 && pb < nb && pb != b ? trackOfBone[static_cast<std::size_t>(pb)] : -1;
+            if (pb >= 0 && pb < nb && pb != b) {
+                e.parent = trackOfBone[static_cast<std::size_t>(pb)];
+                if (const char* n = skel->bones[pb].name.c_str()) e.parentName = n;
+            }
             if (b < nr) {
-                alignas(16) float tr[4], q[4];
-                _mm_store_ps(tr, skel->referencePose[b].translation.quad);
-                _mm_store_ps(q, skel->referencePose[b].rotation.vec.quad);
-                e.heldOff = !MC::IsIdentityLocal(tr[0], tr[1], tr[2], q[0], q[1], q[2], q[3]);
+                e.reference = ClipTrackFrom(skel->referencePose[b], pick.charScale);
+                const auto& r = e.reference;
+                e.heldOff     = !MC::IsIdentityLocal(r.t.x, r.t.y, r.t.z, r.q.x, r.q.y, r.q.z, r.q.w);
             }
         }
         return out;
@@ -17103,18 +17143,30 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
                     ClipTrackFrom(s_clipQs[static_cast<std::size_t>(k)], pick.charScale);
             }
         }
-        t.frames = std::move(frames);
+        t.frames = frames;
         // A track the clip keys nothing on samples as the identity: on a bone its skeleton holds off its parent it
-        // would put the bone on the parent (a body one hip height low), so it drives nothing (MC::ReleasesUnkeyed).
-        t.bones   = TrackBonesOf(pick);
-        t.unkeyed = 0;
-        for (std::size_t r = 1; t.bones && r < t.nodeTrack.size(); ++r) {
-            const std::int32_t k = t.nodeTrack[r];
-            if (k < 0 || static_cast<std::size_t>(k) >= t.bones->size()) continue;
-            if (MC::ReleasesUnkeyed(TrackKeysNothing(t, k), !(*t.bones)[static_cast<std::size_t>(k)].heldOff)) {
-                t.nodeTrack[r] = -1;
-                ++t.unkeyed;
+        // would put the bone on the parent (a body one hip height low), so its frames are the reference pose's, and in
+        // a clip the actor's graph plays it drives nothing (MC::UseOfTrack).
+        t.bones       = TrackBonesOf(pick);
+        t.unkeyed     = 0;
+        t.graphPlayed = pick.clip != nullptr;
+        t.released.clear();
+        std::vector<std::uint8_t> letGo(static_cast<std::size_t>(pick.nt), 0);
+        for (std::int32_t k = 0; t.bones && k < pick.nt; ++k) {
+            const auto& b   = (*t.bones)[static_cast<std::size_t>(k)];
+            const auto  use = MC::UseOfTrack(TrackKeysNothing(t, k), !b.heldOff, t.graphPlayed);
+            if (use == MC::TrackUse::kKeyed) continue;
+            ++t.unkeyed;
+            letGo[static_cast<std::size_t>(k)] = use == MC::TrackUse::kReleased;
+            for (int f = 0; f < t.frameCount; ++f) {
+                (*frames)[static_cast<std::size_t>(f) * static_cast<std::size_t>(pick.nt) + static_cast<std::size_t>(k)] = b.reference;
             }
+        }
+        for (std::size_t r = 1; r < t.nodeTrack.size(); ++r) {
+            const std::int32_t k = t.nodeTrack[r];
+            if (k < 0 || !letGo[static_cast<std::size_t>(k)]) continue;
+            t.nodeTrack[r] = -1;
+            t.released.emplace_back(static_cast<std::int32_t>(r), k);
         }
         t.speed      = t.mode == MC::ClipMode::kHeld ? 0.0f : pick.speed;
         t.animKey    = reinterpret_cast<std::uintptr_t>(pick.anim);
@@ -18284,9 +18336,16 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         int treeAttached = 0, copies = 0, riding = 0;
     };
 
-    // Composes rig node r on rig node `to` from now on, keeping its offset at the bake.
+    // Composes rig node r on rig node `to` from now on, keeping its offset at the bake. False when `to` composes on r
+    // itself (a released bone's driven child): the pose would feed on its own last frame.
     static bool AttachClipNode(ClipPlayer& cp, const ClipRig& rig, std::int32_t r, std::int32_t to)
     {
+        std::int32_t up = to;
+        for (int guard = 0; up > 0 && guard < 512; ++guard) {
+            if (up == r) return false;
+            const auto& n = cp.nodes[static_cast<std::size_t>(up)];
+            up            = n.attachTo >= 0 ? n.attachTo : n.parent;
+        }
         XMVECTOR       det;
         const XMMATRIX rel = XMMatrixMultiply(rig.liveWorld[static_cast<std::size_t>(r)],
                                               XMMatrixInverse(&det, rig.liveWorld[static_cast<std::size_t>(to)]));
@@ -18750,6 +18809,12 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
                           [](const ClipRigNode& x, const ClipRigNode& y) { return x.obj == y.obj; });
     }
 
+    // Whether take t was baked for the use pick has of it: only then do its unkeyed tracks hold (MC::UseOfTrack).
+    static bool SameTrackUse(const ClipTake& t, const ClipPick& pick)
+    {
+        return t.unkeyed == 0 || t.graphPlayed == (pick.clip != nullptr);
+    }
+
     // The take old holds for pick on the same rig, its window the one BakeClipTake would choose from s0: copied
     // into t (the frames are shared) instead of sampled again. False when there is none.
     static bool ReuseClipTake(const ClipPlayer& old, const ClipPlayer& cp, const ClipPick& pick, float s0, ClipTake& t)
@@ -18759,7 +18824,8 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         for (const auto& x : old.takes) {
             if (x.animKey != reinterpret_cast<std::uintptr_t>(pick.anim) || !MC::EqualsI(x.name, pick.name) ||
                 !x.frames || x.nodeTrack.size() != cp.nodes.size() || x.tracks != pick.nt || x.lo != pick.lo ||
-                x.croppedSec != pick.croppedSec || x.windowStart != w.windowStart || x.windowSec != w.windowSec) {
+                x.croppedSec != pick.croppedSec || x.windowStart != w.windowStart || x.windowSec != w.windowSec ||
+                !SameTrackUse(x, pick)) {
                 continue;
             }
             t = x;
@@ -18800,7 +18866,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
             if (sameRig) {
                 for (const auto& x : old.takes) {
                     if (MC::EqualsI(x.name, p.name) && x.animKey == reinterpret_cast<std::uintptr_t>(p.anim) &&
-                        x.nodeTrack.size() == cp.nodes.size()) {
+                        x.nodeTrack.size() == cp.nodes.size() && SameTrackUse(x, p)) {
                         t          = x;
                         t.startSec = 0.0f;
                         return true;
@@ -21127,8 +21193,8 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
     // object, else their root) and is drawn while that actor plays a clip, at the clip's pose of the bone: the clip's
     // pose is the pose drawn. One standing in the scene is at the view's actor's place moved by its offset. A skinned
     // piece is skinned as worn armour is: each of its bones on the actor's bone of that name, a bone the actor lacks
-    // (every bone, for a prop standing in the scene) carried with the prop where the model holds it; other pieces are
-    // rigid. The model's effects are not run (a clone shares its materials, DESIGN.md section 11). Under LiveLock.
+    // riding one they have (RidePropBones); every bone of a prop standing in the scene, or of a skin with none of the
+    // actor's, is carried with the prop where the model holds it. Other pieces are rigid. The model's effects are not run (a clone shares its materials, DESIGN.md section 11). Under LiveLock.
 
     // Where a prop's bone is in a clip's pose (PropBoneIn): rig node `rig`'s world, with the playing take's tracks in
     // `chain` (the bone's first, then its skeleton parents', up to the one rig poses) composed on it. rig -1: none.
@@ -21158,6 +21224,17 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
             std::vector<std::string>                 names;
             std::vector<XMFLOAT4X4>                  skinToBone, model;
             std::vector<PropBone>                    on;
+            // A bone the actor lacks (an SMP piece's own chain) rides one they have, or the prop's place would lift
+            // it a body's height: per bone, the nodes above it in the model with its world in each one's frame, and
+            // its world in the frame of the one `on` names when that is not itself (riding).
+            struct Above
+            {
+                std::string name;
+                XMFLOAT4X4  rel;
+            };
+            std::vector<std::vector<Above>>          above;
+            std::vector<XMFLOAT4X4>                  rel;
+            std::vector<char>                        riding;
             std::shared_ptr<std::vector<XMFLOAT4X4>> palette;
         };
         std::vector<Skin> skins;
@@ -21240,8 +21317,10 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         const bool                    ok = RunGuarded([&]() {
             clone = CloneCachedModel(demanded.get());
             if (!clone) return;
-            // The game attaches the model's root under the node keeping the root's own transform: its pieces' worlds
-            // in the model's frame are what an update from no parent gives.
+            // The game places the root itself, on the node or where the reference stands: the turn a file gives its
+            // root (the vanilla tankards, bread, baskets) is not part of the hold.
+            clone->local.rotate    = RE::NiMatrix3{};
+            clone->local.translate = RE::NiPoint3{};
             RE::NiUpdateData ud{};
             clone->Update(ud);
             auto* named = netimmerse_cast<RE::NiStringExtraData*>(clone->GetExtraData("Prn"));
@@ -21264,7 +21343,8 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
             if (!sd || !si->bones || !SkinBoneDataCovers(si, sd)) continue;
             auto it = std::find_if(p.skins.begin(), p.skins.end(), [&](const ScenePropState::Skin& s) { return s.skin == si; });
             if (it == p.skins.end()) {
-                const std::uint32_t count = sd->GetBoneCount();
+                // The instance's own count, 0 on a skin not bound yet: the data may hold more bones than si->bones.
+                const std::uint32_t count = si->numMatrices ? si->numMatrices : sd->GetBoneCount();
                 if (count == 0 || count > kMaxBones) continue;
                 ScenePropState::Skin s;
                 s.skin     = si;
@@ -21280,11 +21360,27 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
                     XMFLOAT4X4 m;
                     XMStoreFloat4x4(&m, NiTransformToXM(ShippedSkinToBone(sd, i)));
                     s.skinToBone.push_back(m);
-                    XMStoreFloat4x4(&m, NiTransformToXM(bone->world));
+                    const XMMATRIX world = NiTransformToXM(bone->world);
+                    XMStoreFloat4x4(&m, world);
                     s.model.push_back(m);
+                    // Up to the skeleton's "NPC" node and the model's root, which stand at the feet.
+                    auto& above = s.above.emplace_back();
+                    int   depth = 0;
+                    for (RE::NiAVObject* a = bone->parent; a && a != p.model.get() && depth < 64; a = a->parent, ++depth) {
+                        const char* an = a->name.c_str();
+                        if (!an || !*an) continue;
+                        if (_stricmp(an, "NPC") == 0) break;
+                        XMVECTOR       det;
+                        const XMMATRIX rel = XMMatrixMultiply(world, XMMatrixInverse(&det, NiTransformToXM(a->world)));
+                        if (!MatrixIsFinite(rel)) continue;
+                        XMStoreFloat4x4(&m, rel);
+                        above.push_back({ an, m });
+                    }
                 }
                 if (!whole) continue;
                 s.on.assign(count, PropBone{});
+                s.rel.assign(count, XMFLOAT4X4{});
+                s.riding.assign(count, 0);
                 s.palette = std::make_shared<std::vector<XMFLOAT4X4>>(count);
                 p.skins.push_back(std::move(s));
                 it = std::prev(p.skins.end());
@@ -21357,24 +21453,49 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         return false;
     }
 
+    // The node named `name` at or below obj that hangs under no weapon attach node; null for none.
+    static RE::NiAVObject* FindOffWeapons(RE::NiAVObject* obj, const RE::BSFixedString& name, int depth = 0)
+    {
+        if (!obj || depth > 256) return nullptr;
+        if (obj->name == name) return obj;
+        RE::NiNode* node = IsWeaponAttachNode(obj) ? nullptr : obj->AsNode();
+        if (!node) return nullptr;
+        auto& children = node->GetChildren();
+        for (std::uint16_t i = 0; i < children.capacity(); ++i) {   // size() stops short past an empty slot
+            if (auto* found = FindOffWeapons(children[i].get(), name, depth + 1)) return found;
+        }
+        return nullptr;
+    }
+
+    // The rig node of the node actor's 3D names `name`; -1 for none. ofSkin: for a prop's skin bone, never one of the
+    // weapon they carry: a bow's or crossbow's own bones have the same names in every model, and the prop would be
+    // drawn on the actor's.
+    static std::int32_t PropNodeIn(const ClipPlayer& cp, RE::Actor* actor, const std::string& name, bool ofSkin)
+    {
+        RE::NiAVObject* root = actor && !name.empty() ? MirrorRoot3D(actor) : nullptr;
+        if (!root) return -1;
+        const RE::BSFixedString fixed(name.c_str());
+        // GetObjectByName first: it also answers for a flattened tree's bones, which a walk of the children misses.
+        RE::NiAVObject* node = root->GetObjectByName(fixed);
+        if (ofSkin && node && UnderWeaponAttach(node, root)) node = FindOffWeapons(root, fixed);
+        if (!node) return -1;
+        const auto it = std::find_if(cp.nodes.begin(), cp.nodes.end(), [&](const ClipRigNode& n) { return n.obj == node; });
+        return it != cp.nodes.end() ? static_cast<std::int32_t>(it - cp.nodes.begin()) : -1;
+    }
+
     // Where bone `name` of the actor is in their clip pose (PropBone; rig -1: nowhere). A bone the playing take has a
     // track for is where the engine composes it: on the node the take poses for it when that node hangs below the one
     // posing its skeleton parent, else its track on that parent. The node the 3D answers to the name may be neither:
     // a flattened tree keeps some bones with no node of their own, and the node a lookup finds then is not one the
-    // clip moves. Any other bone (a body mod's, an SMP bone, a weapon node), and one whose track keys nothing (the bake
-    // left it at its own offset), is the node of its name. lookupRig: that node's rig index (-1: none). rigOfTrack: per
-    // track of the playing take, the rig node it poses. The draw's thread, after the frame's pose.
+    // clip moves. Any other bone (a body mod's, an SMP bone, a weapon node), and one whose track keys nothing and
+    // poses no node, is the node of its name. lookupRig: that node's rig index (-1: none; PropNodeIn, ofSkin). rigOfTrack: per track
+    // of the playing take, the rig node it poses or left at its own offset. The draw's thread, after the frame's pose.
     static PropBone PropBoneIn(const ClipPlayer& cp, const std::vector<std::int32_t>& rigOfTrack, RE::Actor* actor,
-                               const std::string& name, std::int32_t& lookupRig)
+                               const std::string& name, bool ofSkin, std::int32_t& lookupRig)
     {
         PropBone b;
-        lookupRig = -1;
+        lookupRig = PropNodeIn(cp, actor, name, ofSkin);
         if (name.empty()) return b;
-        RE::NiAVObject* root = actor ? MirrorRoot3D(actor) : nullptr;
-        if (const RE::NiAVObject* node = root ? root->GetObjectByName(RE::BSFixedString(name.c_str())) : nullptr) {
-            const auto it = std::find_if(cp.nodes.begin(), cp.nodes.end(), [&](const ClipRigNode& n) { return n.obj == node; });
-            if (it != cp.nodes.end()) lookupRig = static_cast<std::int32_t>(it - cp.nodes.begin());
-        }
         b.rig                 = lookupRig;
         const ClipTake& t     = cp.Cur();
         const auto*     bones = t.bones.get();
@@ -21389,22 +21510,26 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
             const auto i = static_cast<std::size_t>(track);
             return track >= 0 && i < rigOfTrack.size() ? rigOfTrack[i] : -1;
         };
-        if (k < 0 || (posed(k) < 0 && TrackKeysNothing(t, k))) return b;
-        const std::int32_t own = posed(k), up = posed((*bones)[static_cast<std::size_t>(k)].parent);
+        if (k < 0) return b;
+        const auto bone = [&](std::int32_t track) -> const ClipTrackBone& { return (*bones)[static_cast<std::size_t>(track)]; };
+        if (posed(k) < 0 && TrackKeysNothing(t, k)) return b;
+        const std::int32_t own = posed(k), up = posed(bone(k).parent);
         if (own >= 0 && (up < 0 || HangsBelow(cp, own, up))) {
             b.rig = own;
             return b;
         }
-        // Its track, and its skeleton parents' up to the first one the take poses a node for (none: the actor's root).
-        b.rig = 0;
-        for (int guard = 0; k >= 0 && guard < 64; ++guard) {
-            b.chain.push_back(k);
-            k = (*bones)[static_cast<std::size_t>(k)].parent;
-            if (const std::int32_t r = posed(k); r >= 0) {
-                b.rig = r;
-                break;
-            }
+        // Its track, and its skeleton parents' up to the first one the take poses a node for. With none: on the actor's
+        // root from the skeleton's root bone, else on the node of the parent the clip has no track for. Without that
+        // node the tracks compose on nothing (the root would put the prop at the feet): the node of its own name.
+        auto         chain = MC::ChainToPosed(k, [&](std::int32_t track) { return bone(track).parent; }, posed);
+        std::int32_t on    = chain.on;
+        if (on < 0) {
+            const std::string& above = bone(chain.tracks.back()).parentName;
+            on                       = above.empty() ? 0 : PropNodeIn(cp, actor, above, ofSkin);
         }
+        if (on < 0) return b;
+        b.rig   = on;
+        b.chain = std::move(chain.tracks);
         return b;
     }
 
@@ -21438,6 +21563,51 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         return MatrixIsFinite(out);
     }
 
+    // Hangs each skin bone the actor lacks on one they have: the nearest node above it in the model that find places,
+    // else, as a skin's weights at that spot would, the skin's own placed bone nearest to it in the bind pose. A skin
+    // none of whose bones are the actor's (a bow's) stays with the prop.
+    template <class Find>
+    static void RidePropBones(ScenePropState::Skin& sk, Find&& find)
+    {
+        const std::size_t    n = (std::min)({ sk.on.size(), sk.above.size(), sk.rel.size(), sk.skinToBone.size() });
+        std::vector<char>    placed(n, 0);
+        std::vector<XMMATRIX> bind(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            XMVECTOR det;
+            sk.riding[i] = 0;
+            placed[i]    = sk.on[i].rig >= 0;
+            bind[i]      = XMMatrixInverse(&det, XMLoadFloat4x4(&sk.skinToBone[i]));
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+            if (placed[i]) continue;
+            for (const auto& a : sk.above[i]) {
+                PropBone b = find(a.name);
+                if (b.rig < 0) continue;
+                sk.on[i]     = std::move(b);
+                sk.rel[i]    = a.rel;
+                sk.riding[i] = 1;
+                break;
+            }
+            if (sk.riding[i]) continue;
+            std::size_t best = n;
+            float       near2 = FLT_MAX;
+            for (std::size_t j = 0; j < n; ++j) {
+                if (!placed[j]) continue;
+                const float d2 = XMVectorGetX(XMVector3LengthSq(XMVectorSubtract(bind[i].r[3], bind[j].r[3])));
+                if (d2 < near2) {
+                    near2 = d2;
+                    best  = j;
+                }
+            }
+            if (best == n) continue;
+            const XMMATRIX rel = XMMatrixMultiply(bind[i], XMLoadFloat4x4(&sk.skinToBone[best]));
+            if (!MatrixIsFinite(rel)) continue;
+            sk.on[i] = sk.on[best];
+            XMStoreFloat4x4(&sk.rel[i], rel);
+            sk.riding[i] = 1;
+        }
+    }
+
     // The clip's pose of the bone a prop on actor state s hangs from, this frame: the entry's node, else its model's
     // Prn node, else the actor's root (rig node 0), found again with its skins' bones on each new bake or take
     // (PropBoneIn). False while s plays no clip.
@@ -21459,12 +21629,15 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
                     rigOfTrack[static_cast<std::size_t>(k)] = static_cast<std::int32_t>(r);
                 }
             }
+            for (const auto& [r, k] : t.released) {
+                if (k >= 0 && k < t.tracks && rigOfTrack[static_cast<std::size_t>(k)] < 0) rigOfTrack[static_cast<std::size_t>(k)] = r;
+            }
             p.bone      = PropBone{ 0, {} };
             p.lookupRig = -1;
             p.rigNode   = "the root";
             for (const std::string* name : { &p.entry.node, &p.prn }) {
                 std::int32_t lookup = -1;
-                PropBone     b      = PropBoneIn(cp, rigOfTrack, actor, *name, lookup);
+                PropBone     b      = PropBoneIn(cp, rigOfTrack, actor, *name, false, lookup);
                 if (b.rig < 0) continue;
                 p.bone      = std::move(b);
                 p.lookupRig = lookup;
@@ -21474,8 +21647,12 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
             for (auto& sk : p.skins) {
                 for (std::size_t i = 0; i < sk.names.size() && i < sk.on.size(); ++i) {
                     std::int32_t lookup = -1;
-                    sk.on[i]            = PropBoneIn(cp, rigOfTrack, actor, sk.names[i], lookup);
+                    sk.on[i]            = PropBoneIn(cp, rigOfTrack, actor, sk.names[i], true, lookup);
                 }
+                RidePropBones(sk, [&](const std::string& name) {
+                    std::int32_t lookup = -1;
+                    return PropBoneIn(cp, rigOfTrack, actor, name, true, lookup);
+                });
             }
         }
         return PropBoneWorld(cp, p.bone, out);
@@ -21515,7 +21692,7 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
     }
 
     // Fills a prop's skins for this frame: each bone where the actor's clip pose has it (cp; null for a prop standing in
-    // the scene), else carried with the prop (its world in the model's frame on `parent`), and the skinned pieces' sort
+    // the scene) or with the bone of theirs it rides (RidePropBones), else carried with the prop (its world in the model's frame on `parent`), and the skinned pieces' sort
     // centres. Returns how many bones are on the actor's.
     static int FillPropSkins(ScenePropState& p, const ClipPlayer* cp, const XMMATRIX& parent)
     {
@@ -21525,7 +21702,11 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
             for (std::size_t i = 0; i < pal.size() && i < sk.skinToBone.size() && i < sk.model.size(); ++i) {
                 XMMATRIX boneW;
                 if (cp && i < sk.on.size() && PropBoneWorld(*cp, sk.on[i], boneW)) {
-                    ++onTheirs;
+                    if (sk.riding[i]) {
+                        boneW = XMMatrixMultiply(XMLoadFloat4x4(&sk.rel[i]), boneW);
+                    } else {
+                        ++onTheirs;
+                    }
                 } else {
                     boneW = XMMatrixMultiply(XMLoadFloat4x4(&sk.model[i]), parent);
                 }
@@ -21614,9 +21795,8 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
                     const auto& cp = s->clip;
                     if (!p.bone.chain.empty()) {
                         const auto*        bones = cp.Cur().bones.get();
-                        const std::int32_t up    = bones ? (*bones)[static_cast<std::size_t>(p.bone.chain.back())].parent : -1;
-                        how = fmt::format(", from the clip's track for it on {}",
-                                          up >= 0 ? (*bones)[static_cast<std::size_t>(up)].name : std::string("their root"));
+                        const std::string  up    = bones ? (*bones)[static_cast<std::size_t>(p.bone.chain.back())].parentName : "";
+                        how = fmt::format(", from the clip's track for it on {}", up.empty() ? std::string("their root") : up);
                     }
                     if (p.lookupRig < 0 && p.rigNode != "the root") {
                         how += "; their 3D has no node of that name";
@@ -21630,8 +21810,15 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
                                                      (w._43 - at.z) * (w._43 - at.z)));
                     }
                     std::size_t skinBones = 0;
-                    for (const auto& sk : p.skins) skinBones += sk.names.size();
-                    if (skinBones > 0) how += fmt::format("; skinned, {} of its {} bone(s) on theirs", onTheirs, skinBones);
+                    std::size_t riding    = 0;
+                    for (const auto& sk : p.skins) {
+                        skinBones += sk.names.size();
+                        riding += static_cast<std::size_t>(std::count(sk.riding.begin(), sk.riding.end(), 1));
+                    }
+                    if (skinBones > 0) {
+                        how += fmt::format("; skinned, {} of its {} bone(s) on theirs, {} riding one of theirs", onTheirs,
+                                           skinBones, riding);
+                    }
                     SKSE::log::info("MannequinRenderer/props: '{}' drawn on {:08X}'s {} (the model names '{}'){}", p.entry.model,
                                     p.entry.actor, p.rigNode, p.prn, how);
                 }
@@ -22672,7 +22859,9 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
                    timer.frame);
         timer.Enter(&DrawTimingCore::Frame::neural);
         // A frame still is the frame as drawn; the published image goes through NR first when NeuralLive is on.
-        const bool neuralPending = NeuralLive::Process(device, context, LT().rtTex.Get(), LT().srv.Get(), LT().depthTex.Get(),
+        // NR takes and gives an opaque picture, so a view on a transparent ground is published as drawn.
+        const bool neuralPending = !transparentBackdrop &&
+                                   NeuralLive::Process(device, context, LT().rtTex.Get(), LT().srv.Get(), LT().depthTex.Get(),
                                                        LT().depthCopyTex.Get(), LT().depthCopySRV.Get(), plan.offW,
                                                        plan.offH, lv.rectW, lv.rectH, ActorImg().view, lv.fid, timer.frame.nr);
         // The offscreen IS the client's image.

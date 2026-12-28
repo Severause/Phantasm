@@ -5,6 +5,9 @@
 #include "ActorCollectCore.h"
 #include "TestHarness.h"
 
+#include <array>
+#include <cmath>
+#include <initializer_list>
 #include <limits>
 
 namespace Phantasm::Tests
@@ -244,10 +247,21 @@ namespace Phantasm::Tests
                   !AC::TakesChain(false, 0.001f, nan, 1.0f) && !AC::TakesChain(false, 0.001f, 1.0f, nan),
               "shrunk world: a scale that cannot be read replaces nothing");
 
-        Check(AC::SkinWorldTableIsStale(0.0f, 0.0f, 100.0f, 0.0f, 0.0f, 112.0f),
-              "skin palette: a High Heels-sized cached bone offset takes the node world");
-        Check(!AC::SkinWorldTableIsStale(0.0f, 0.0f, 100.0f, 0.2f, 0.1f, 100.1f) &&
-                  !AC::SkinWorldTableIsStale(nan, 0.0f, 100.0f, 0.0f, 0.0f, 112.0f),
-              "skin palette: ordinary drift and non-finite data keep the cached world");
+        const auto lift = [](std::initializer_list<std::array<float, 3>> deltas) {
+            AC::LiftSpread s;
+            for (const auto& d : deltas) s.Add(d[0], d[1], d[2]);
+            return s.IsLift();
+        };
+        Check(lift({ { 0, 0, 12.0f }, { 0.1f, 0, 12.2f }, { 0, -0.1f, 11.9f } }), "lift: every bone the same step up");
+        Check(lift({ { 0, 0, -4.0f }, { 0, 0, -4.1f } }), "lift: and the step back down when the heels come off");
+        Check(!lift({}), "lift: a skin whose table is its nodes' own worlds has none");
+        Check(!lift({ { 0, 0, 0.3f }, { 0, 0, 0.2f } }), "lift: ordinary drift keeps the table");
+        Check(!lift({ { 0, 0, 12.0f }, { 0, 0, 0.0f } }), "lift: one bone out of line keeps the table");
+        Check(!lift({ { 3.0f, 0, 12.0f }, { 3.0f, 0, 12.0f } }), "lift: a walking actor's move keeps the table");
+        Check(!lift({ { 0, 0, nan }, { 0, 0, 12.0f } }) && !lift({ { nan, 0, 12.0f } }) && !lift({ { 0, 0, 12.0f }, { 0, 0, nan } }),
+              "lift: a world that cannot be read keeps the table");
+        Check(std::fabs(AC::HeelLift(10.0f, 0.0f, 1.03f) - 10.3f) < 1e-4f && AC::HeelLift(2.0f, 2.0f, 1.0f) == 0.0f &&
+                  AC::HeelLift(nan, 0.0f, 1.0f) == 0.0f,
+              "heel lift: the NPC node over the skeleton's own, scaled with the actor");
     }
 }

@@ -11,7 +11,9 @@
 // on), Ctrl+Shift+F7 the one before; Ctrl+F7 back to the classic pose also goes back to the idle cycle. Ctrl+Alt+F7
 // brings a partner into the picture (the "scene" hint: the actor under the crosshair, else the nearest other one) or
 // sends them away. A stage is a line of Data/SKSE/Plugins/PhantasmProbe/clips.txt, "<first position> | <second>"
-// (paths under meshes, '#' starts a comment; the second may be left off), else five stages of vanilla idles.
+// (paths under meshes, '#' starts a comment; the second may be left off), else five stages of vanilla idles. A third
+// field gives the view's actor props (the "props" hint): "<model> @ <node>, <model>", the node left off for the model's
+// own; "<clip> | | <props>" has no second position.
 // The first position goes to the woman of a pair with one, the view's actor otherwise. Alt+Shift+F7 toggles the "aim"
 // hint between face and figure (Phantasm 1.1.0+): with a stage playing, the camera keeps the face in view however
 // the stage turns or lays the actor down; the zoom then closes on the face, so 8/2/4/6 do nothing.
@@ -23,7 +25,8 @@
 // Shift+F8 asks for a Cutout still of the actor under the crosshair or the player, Ctrl+Shift+F8 for an item still of
 // the item panel's item (or the item Ctrl+F8 would pick), and each logs the answer (since 0.4.0 a shot draws beside
 // the open views; before, it answered view-drawing while one drew). Alt+Shift+F8 toggles the "freeze" hint on the
-// first panel (Phantasm 1.0.0+) and logs QueryHint("freeze"): freeze it, open F8 on the same actor, re-dress them.
+// first panel (Phantasm 1.0.0+), Ctrl+Alt+F8 its "backdrop" hint between transparent (floor off with it) and the
+// preset's (Phantasm 1.4.0+). The freeze key logs QueryHint("freeze"): freeze it, open F8 on the same actor, re-dress them.
 
 #include <RE/Skyrim.h>
 #include <SKSE/SKSE.h>
@@ -75,6 +78,7 @@ namespace
     MAGELIGHT_API::ViewId           g_page = 0;
     bool                            g_captured = false;
     bool                            g_frozen   = false;   // the first panel's "freeze" hint
+    bool                            g_clear    = false;   // the first panel's "backdrop" hint: transparent, floor off
     bool                            g_faceAim  = false;   // the first panel's "aim" hint: face, else figure
     std::size_t                     g_size  = 0;   // index into kSizes
     std::uint32_t                   g_picW = 360, g_picH = 480;
@@ -82,6 +86,7 @@ namespace
     struct Stage
     {
         std::string first, second;   // the files of the two positions; second may be empty
+        std::vector<std::pair<std::string, std::string>> props;   // model and node ("": the model's own)
     };
     std::vector<Stage>              g_clips;          // the stages Shift+F7 steps through
     int                             g_clip    = -1;   // the one playing, -1 for the idle cycle
@@ -199,8 +204,24 @@ namespace
         if (std::ifstream in(list); in) {
             for (std::string line; std::getline(in, line);) {
                 if (const auto hash = line.find('#'); hash != std::string::npos) line.erase(hash);
-                const auto bar = line.find('|');
-                Stage      st{ Trimmed(line.substr(0, bar)), bar == std::string::npos ? std::string{} : Trimmed(line.substr(bar + 1)) };
+                std::vector<std::string> f;
+                for (std::size_t at = 0;;) {
+                    const auto bar = line.find('|', at);
+                    f.push_back(Trimmed(line.substr(at, bar == std::string::npos ? bar : bar - at)));
+                    if (bar == std::string::npos) break;
+                    at = bar + 1;
+                }
+                f.resize(3);
+                Stage st{ f[0], f[1], {} };
+                for (std::size_t at = 0; !f[2].empty() && at < f[2].size();) {
+                    const auto comma = (std::min)(f[2].find(',', at), f[2].size());
+                    const auto one   = f[2].substr(at, comma - at);
+                    const auto node  = one.find('@');
+                    if (auto model = Trimmed(one.substr(0, node)); !model.empty()) {
+                        st.props.emplace_back(std::move(model), node == std::string::npos ? std::string{} : Trimmed(one.substr(node + 1)));
+                    }
+                    at = comma + 1;
+                }
                 if (!st.first.empty()) g_clips.push_back(std::move(st));
             }
         }
@@ -214,7 +235,7 @@ namespace
             };
             for (const auto& stage : kVanillaStages) {
                 g_clips.push_back({ std::format("actors\\character\\animations\\{}", stage[0]),
-                                    std::format("actors\\character\\animations\\{}", stage[1]) });
+                                    std::format("actors\\character\\animations\\{}", stage[1]), {} });
             }
         }
         SKSE::log::info("probe: {} stages for Shift+F7", g_clips.size());
@@ -242,6 +263,7 @@ namespace
         g_clip = i;
         if (i < 0) {
             g_api->SetHint(g_view, "scene", "");
+            g_api->SetHint(g_view, "props", "");
             g_api->SetHint(g_view, "idle", "");
             PageCall(std::format("window.probeStatus({})", JsString("idle cycle")));
             return;
@@ -256,11 +278,17 @@ namespace
         const auto& mine      = mineFirst ? st.first : st.second;
         const auto& theirs    = mineFirst ? st.second : st.first;
         g_api->SetHint(g_view, "scene", pair ? std::format("{:08X}|file:{}", g_partner, theirs).c_str() : "");
+        std::string props;
+        for (const auto& [model, node] : st.props) {
+            props += std::format("{}{:08X}|{}{}{}", props.empty() ? "" : ";", g_actor, model, node.empty() ? "" : "|", node);
+        }
+        g_api->SetHint(g_view, "props", props.c_str());
         g_api->SetHint(g_view, "idle", ("file:" + mine).c_str());
         PageCall(std::format("window.probeStatus({})",
                              JsString(std::format("stage {}/{}: {}{}", i + 1, g_clips.size(), BaseNameOf(mine),
                                                   pair ? std::format(" + {:08X} {}", g_partner, BaseNameOf(theirs))
-                                                       : std::string{}))));
+                                                       : st.props.empty() ? std::string{}
+                                                                       : " with " + BaseNameOf(st.props.front().first)))));
         SKSE::log::info("probe: stage {}/{}: {:08X} plays {}{}", i + 1, g_clips.size(), g_actor, mine,
                         pair ? std::format(", {:08X} plays {}", g_partner, theirs) : std::string{});
     }
@@ -329,6 +357,7 @@ namespace
             // The clip and the scene end with the view (Phantasm puts them back to the idle cycle).
             g_clip    = -1;
             g_partner = 0;
+            g_clear   = false;
             g_api->CloseView(g_view);
             g_view = 0;
             g_mod.v4()->ShowView(g_page, false);
@@ -443,6 +472,12 @@ namespace
         if (g_view) g_api->ResizeView(g_view, g_picW, g_picH);
     }
 
+    void SetBackdrop()
+    {
+        g_api->SetHint(g_view, "backdrop", g_clear ? "transparent" : "");
+        g_api->SetHint(g_view, "floor", g_clear ? "off" : "on");
+    }
+
     /// A fresh view of the same actor: the camera starts over (OpenView on an open slot keeps its camera).
     void ResetCamera()
     {
@@ -454,6 +489,7 @@ namespace
         // A new view starts from no hints: the pose, the freeze, the aim and the stage come back with it.
         if (g_frozen) g_api->SetHint(g_view, "freeze", "on");
         if (g_faceAim) g_api->SetHint(g_view, "aim", "face");
+        if (g_clear) SetBackdrop();
         if (g_captured) {
             g_api->SetHint(g_view, "pose", "captured");
             g_api->SetHint(g_view, "motion", "on");
@@ -501,7 +537,14 @@ namespace
                 const bool ctrl  = (::GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
                 if (b->GetIDCode() == kKey2) {
                     const bool alt2 = (::GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
-                    if (shift && ctrl) RequestItemShot();
+                    if (ctrl && alt2) {
+                        if (g_view) {
+                            g_clear = !g_clear;
+                            SetBackdrop();
+                            SKSE::log::info("probe: backdrop {} on the first panel", g_clear ? "transparent" : "opaque");
+                        }
+                    }
+                    else if (shift && ctrl) RequestItemShot();
                     else if (shift && alt2) {
                         if (g_view) {
                             g_frozen = !g_frozen;
