@@ -276,6 +276,7 @@ namespace Phantasm::Host
             if (changed("weapons")) r->SetWeapons(v.id, IsOn(VRC::Hint(v, "weapons"), true));
             if (changed("floor")) r->SetFloor(v.id, IsOn(VRC::Hint(v, "floor"), true));
             if (changed("lighting")) r->SetLighting(v.id, VRC::Hint(v, "lighting"));
+            if (changed("backdrop")) r->SetTransparentBackdrop(v.id, VRC::LowerKey(VRC::Hint(v, "backdrop")) == "transparent");
             if (changed("aim")) r->SetAim(v.id, VRC::Hint(v, "aim"));
             if (changed("scale")) r->SetFigureScale(v.id, VRC::FigureScaleHint(VRC::Hint(v, "scale")));
             if (changed("freeze")) r->SetFreeze(v.id, IsOn(VRC::Hint(v, "freeze"), false));

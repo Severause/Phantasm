@@ -11400,13 +11400,14 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
     static auto& s_actorImageRegs = NeverDestroyed<std::unordered_map<std::string, ActorImageReg>>();
 
     // An actor view's display hints (Host's ApplyHints; the API's "pose", "motion", "weapons", "floor", "lighting",
-    // "freeze", "aim" and "scale"). The view's own: another view of the same actor may draw them otherwise.
+    // "backdrop", "freeze", "aim" and "scale"). The view's own: another view of the same actor may draw them otherwise.
     struct ViewHints
     {
         bool                       captured = false;   // the captured pose, else the classic doll
         bool                       motion   = false;   // the captured view follows the NPC
         bool                       weapons  = true;
         bool                       floor    = true;
+        bool                       transparentBackdrop = false;
         MirrorLightingCore::Preset lighting = MirrorLightingCore::kDefaultPreset;
         bool                       freeze   = false;   // draw the look held when it froze (FreezeCore, TendActorLive)
         StillShotCore::Aim         aim      = StillShotCore::Aim::kFigure;   // the camera faces the drawn head (FaceAimCore)
@@ -22329,11 +22330,13 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         }
 
         // ── Pass 1: figure into the supersampled offscreen ──────────
-        // The preset's backdrop (the studio preset's is dark).
-        // A shot's ground is transparent black: the strand blend and the cutout's downscale mix the clear colour into
-        // the edges.
-        const float backdrop[4] = { portrait ? 0.0f : look.background.r, portrait ? 0.0f : look.background.g,
-                                    portrait ? 0.0f : look.background.b, portrait ? 0.0f : 1.0f };
+        // A portrait and a transparent-backdrop view start on transparent black, so the strand blend mixes clear
+        // pixels into the edges. Ordinary live views retain their lighting preset's opaque backdrop.
+        const bool transparentBackdrop = portrait || ActorHints().transparentBackdrop;
+        const float backdrop[4] = { transparentBackdrop ? 0.0f : look.background.r,
+                                    transparentBackdrop ? 0.0f : look.background.g,
+                                    transparentBackdrop ? 0.0f : look.background.b,
+                                    transparentBackdrop ? 0.0f : 1.0f };
         const D3D11_VIEWPORT vp = BeginLiveOffscreenPass(context, gpu, plan, backdrop);
         ID3D11Buffer* cb = gpu->constantBuffer.Get();
 
@@ -23313,6 +23316,13 @@ float4 PS_FxComposite(FULL_OUT input) : SV_Target
         ActorViewScope scope(MakeActorView(view));
         const auto     p = MirrorLightingCore::ParsePreset(preset);
         if (std::exchange(ActorHints().lighting, p) != p) ActorImg().dirty = true;
+    }
+
+    void MannequinRenderer::SetTransparentBackdrop(std::uint32_t view, bool on)
+    {
+        LiveLock       lock;
+        ActorViewScope scope(MakeActorView(view));
+        if (std::exchange(ActorHints().transparentBackdrop, on) != on) ActorImg().dirty = true;
     }
 
     // Any other word than face or figure is the default, figure. A change redraws; the face camera starts where the
